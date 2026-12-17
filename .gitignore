@@ -1,18 +1,22 @@
-# Ignore object files
+# Ignore object & dependency files
 *.o
+*.d
 
 # Ignore executable files
 *.exe
 
 *.zip
-
 *.tar.gz
-
 *.7z
 
-/tests/testbed/main
 /tests/solar_system/main
+/tests/graphics/*/main
+/tests/compute/*/main
+/tests/audio/*/main
+/tests/raytracing/*/main
+tests/compute/*/shaders/compiled/
+compute_output.csv
+*.sf2
 
 # Ignore compiled shaders
-shaders/compiled/
-
+core/shaders/compiled/

@@ -1,132 +1,169 @@
-
-
 # Detect OS
 ifeq ($(OS),Windows_NT)
 
-TARGET = main
-CC = g++
-CFLAGS = -std=c++17 -DDEBUG -D_USE_MATH_DEFINES -I../../external -I../../audio -I../../graphics -I"C:/glfw-3.4.bin.WIN64/include" -I"C:/VulkanSDK/1.3.280.0/Include"
-LIBS = -L"C:/glfw-3.4.bin.WIN64/lib-mingw-w64" -L"C:/VulkanSDK/1.3.280.0/Lib" -lglfw3 -lglu32 -lgdi32 -lvulkan-1 -lopengl32
+TARGET = main.exe
+CC     = gcc
+CXX    = g++
 
-# Paths
-MATH_FOLDER = ../../graphics/math
-GRAPHICS_FOLDER = ../../graphics
-VULKAN_FOLDER = ../../graphics/vulkan
-PRIMITIVES_FOLDER = ../../graphics/primitives
-AUDIO_FOLDER = ../../audio
-SHADER_FOLDER = ../../shaders
-SHADER_FOLDER2 = ../../shaders/compiled
-VULKAN_SDK_BIN = C:/VulkanSDK/1.3.280.0/Bin
+VULKAN_SDK ?= C:/VulkanSDK/1.3.280.0
+GLSL_COMPILER = "$(VULKAN_SDK)/Bin/glslc.exe"
 
-# Detect source files
-SRC = main.cpp $(wildcard $(MATH_FOLDER)/*.cpp) $(wildcard $(GRAPHICS_FOLDER)/*.cpp) $(wildcard $(VULKAN_FOLDER)/*.cpp) $(wildcard $(PRIMITIVES_FOLDER)/*.cpp) $(wildcard $(AUDIO_FOLDER)/*.cpp)
-OBJS = $(SRC:.cpp=.o)
+INCLUDES = -I../../core -I../../external -I../../core/audio -I../../core/graphics -I../../core/platform -I"$(VULKAN_SDK)/Include"
+CFLAGS   = -D_USE_MATH_DEFINES -MMD -MP $(INCLUDES)
+CXXFLAGS = -std=c++17 -D_USE_MATH_DEFINES -MMD -MP $(INCLUDES)
+LIBS     = -L"$(VULKAN_SDK)/Lib" -lvulkan-1 -lgdi32 -luser32 -lpthread -lwinmm
 
-# Detect GLSL shader files
-VERT_SHADERS = $(wildcard $(SHADER_FOLDER)/*.vert)
-FRAG_SHADERS = $(wildcard $(SHADER_FOLDER)/*.frag)
-COMP_SHADERS = $(wildcard $(SHADER_FOLDER)/*.comp)
+CORE_FOLDER          = ../../core
+CORE_MEMORY_FOLDER   = ../../core/memory
+MATH_FOLDER          = ../../core/math
+GRAPHICS_FOLDER      = ../../core/graphics
+VULKAN_FOLDER        = ../../core/graphics/vulkan
+VULKAN_MEMORY_FOLDER = ../../core/graphics/vulkan/memory
+PRIMITIVES_FOLDER    = ../../core/graphics/primitives
+AUDIO_FOLDER         = ../../core/audio
+PLATFORM_FOLDER      = ../../core/platform
+SHADER_FOLDER        = ../../core/shaders
+SHADER_OUT           = ../../core/shaders/compiled
 
-# Define SPIR-V outputs
-VERT_SPV = $(patsubst $(SHADER_FOLDER)/%.vert,$(SHADER_FOLDER2)/%.vert.spv,$(VERT_SHADERS))
-FRAG_SPV = $(patsubst $(SHADER_FOLDER)/%.frag,$(SHADER_FOLDER2)/%.frag.spv,$(FRAG_SHADERS))
-COMP_SPV = $(patsubst $(SHADER_FOLDER)/%.comp,$(SHADER_FOLDER2)/%.comp.spv,$(COMP_SHADERS))
+CPP_SRC = main.cpp \
+          $(wildcard $(CORE_FOLDER)/*.cpp) \
+          $(wildcard $(CORE_MEMORY_FOLDER)/*.cpp) \
+          $(wildcard $(MATH_FOLDER)/*.cpp) \
+          $(wildcard $(GRAPHICS_FOLDER)/*.cpp) \
+          $(wildcard $(VULKAN_FOLDER)/*.cpp) \
+          $(wildcard $(VULKAN_MEMORY_FOLDER)/*.cpp) \
+          $(wildcard $(PRIMITIVES_FOLDER)/*.cpp) \
+          $(wildcard $(AUDIO_FOLDER)/*.cpp)
+C_SRC   = $(wildcard $(PLATFORM_FOLDER)/win32/*.c)
+OBJS    = $(CPP_SRC:.cpp=.o) $(C_SRC:.c=.o)
 
-all: $(TARGET) $(VERT_SPV) $(FRAG_SPV) $(COMP_SPV)
+GLSL_SHADERS  = $(wildcard $(SHADER_FOLDER)/*.glsl)
+COMP_SHADERS  = $(wildcard $(SHADER_FOLDER)/*.comp)
+GLSL_VERT_SPV = $(patsubst $(SHADER_FOLDER)/%.glsl,$(SHADER_OUT)/%.vert.spv,$(GLSL_SHADERS))
+GLSL_FRAG_SPV = $(patsubst $(SHADER_FOLDER)/%.glsl,$(SHADER_OUT)/%.frag.spv,$(GLSL_SHADERS))
+COMP_SPV      = $(patsubst $(SHADER_FOLDER)/%.comp,$(SHADER_OUT)/%.comp.spv,$(COMP_SHADERS))
 
-# Compile C++ files
+all: $(TARGET) $(GLSL_VERT_SPV) $(GLSL_FRAG_SPV) $(COMP_SPV)
+
 $(TARGET): $(OBJS)
-	$(CC) $^ -o $@ $(CFLAGS) $(LIBS)
+	$(CXX) $^ -o $@ $(CXXFLAGS) $(LIBS)
 
-# Pattern rule for C++ compilation
 %.o: %.cpp
-	$(CC) -c $< -o $@ $(CFLAGS)
+	$(CXX) -c $< -o $@ $(CXXFLAGS)
 
-# Pattern rules for GLSL compilation
-$(SHADER_FOLDER2)/%.vert.spv: $(SHADER_FOLDER)/%.vert
-	mkdir "$(SHADER_FOLDER2)" 2>nul || exit 0
-	$(VULKAN_SDK_BIN)/glslc.exe $< -o $@
+%.o: %.c
+	$(CXX) -c $< -o $@ $(CXXFLAGS)
 
-$(SHADER_FOLDER2)/%.frag.spv: $(SHADER_FOLDER)/%.frag
-	mkdir "$(SHADER_FOLDER2)" 2>nul || exit 0
-	$(VULKAN_SDK_BIN)/glslc.exe $< -o $@
+$(SHADER_OUT)/%.vert.spv: $(SHADER_FOLDER)/%.glsl
+	mkdir "$(subst /,\,$(SHADER_OUT))" 2>nul || exit 0
+	$(GLSL_COMPILER) -fshader-stage=vert -DVERT $< -o $@
 
-$(SHADER_FOLDER2)/%.comp.spv: $(SHADER_FOLDER)/%.comp
-	mkdir "$(SHADER_FOLDER2)" 2>nul || exit 0
-	$(VULKAN_SDK_BIN)/glslc.exe $< -o $@
+$(SHADER_OUT)/%.frag.spv: $(SHADER_FOLDER)/%.glsl
+	mkdir "$(subst /,\,$(SHADER_OUT))" 2>nul || exit 0
+	$(GLSL_COMPILER) -fshader-stage=frag -DFRAG $< -o $@
+
+$(SHADER_OUT)/%.comp.spv: $(SHADER_FOLDER)/%.comp
+	mkdir "$(subst /,\,$(SHADER_OUT))" 2>nul || exit 0
+	$(GLSL_COMPILER) -I$(SHADER_FOLDER) $< -o $@
+
 run:
-	./main
+	./$(TARGET)
+
+-include $(OBJS:.o=.d)
 
 clean:
-	del /Q *.exe *.o $(subst /,\,$(GRAPHICS_FOLDER))\*.o $(subst /,\,$(PRIMITIVES_FOLDER))\*.o $(subst /,\,$(AUDIO_FOLDER))\*.o $(subst /,\,$(VULKAN_FOLDER))\*.o $(subst /,\,$(MATH_FOLDER))\*.o $(subst /,\,$(SHADER_FOLDER2))\*.spv
+	del /Q $(TARGET) *.o *.d 2>nul || exit 0
+	for /r ..\..\core %%f in (*.o *.d) do @del /Q "%%f" 2>nul
+	if exist ..\..\core\shaders\compiled rmdir /S /Q ..\..\core\shaders\compiled
+
 else
 
 TARGET = main
-CC = g++
-# Use -lGL and -lX... for general Linux linking, and standard -I for includes.
-# The project likely needs standard GLFW includes, which are often installed
-# to /usr/include/ or similar, so we remove the specific C: paths.
-# We also use forward slashes for all paths, which is standard on Linux.
-CFLAGS = -std=c++17 -DDEBUG -I../../external -I../../audio -I../../graphics
-# The LIBS are simplified to use the standard library names on Linux.
-LIBS = -lglfw -lvulkan -ldl -lpthread -lX11 -lXxf86vm -lXrandr -lXi
+CC     = gcc
+CXX    = g++
 
-# Paths - Use standard Linux forward slashes and assume system-installed glslc
-MATH_FOLDER = ../../graphics/math
-GRAPHICS_FOLDER = ../../graphics
-VULKAN_FOLDER = ../../graphics/vulkan
-PRIMITIVES_FOLDER = ../../graphics/primitives
-AUDIO_FOLDER = ../../audio
-SHADER_FOLDER = ../../shaders
-SHADER_FOLDER2 = ../../shaders/compiled
-# The glslc compiler is expected to be in the system's PATH
-GLSLC_COMPILER = glslc
+GLSL_COMPILER = glslc
 
-# Detect source files
-SRC = main.cpp $(wildcard $(MATH_FOLDER)/*.cpp) $(wildcard $(GRAPHICS_FOLDER)/*.cpp) $(wildcard $(VULKAN_FOLDER)/*.cpp) $(wildcard $(PRIMITIVES_FOLDER)/*.cpp) $(wildcard $(AUDIO_FOLDER)/*.cpp)
-OBJS = $(SRC:.cpp=.o)
+INCLUDES = -I../../core -I../../external -I../../core/audio -I../../core/graphics -I../../core/platform
+ifneq ($(VULKAN_SDK),)
+INCLUDES += -I$(VULKAN_SDK)/include
+LIBS_VK   = -L$(VULKAN_SDK)/lib -lvulkan
+else
+LIBS_VK   = -lvulkan
+endif
 
-# Detect GLSL shader files
-VERT_SHADERS = $(wildcard $(SHADER_FOLDER)/*.vert)
-FRAG_SHADERS = $(wildcard $(SHADER_FOLDER)/*.frag)
-COMP_SHADERS = $(wildcard $(SHADER_FOLDER)/*.comp)
+WAYLAND_CFLAGS := $(shell pkg-config --cflags wayland-client wayland-cursor 2>/dev/null)
+WAYLAND_LIBS   := $(shell pkg-config --libs wayland-client wayland-cursor 2>/dev/null)
 
-# Define SPIR-V outputs
-VERT_SPV = $(patsubst $(SHADER_FOLDER)/%.vert,$(SHADER_FOLDER2)/%.vert.spv,$(VERT_SHADERS))
-FRAG_SPV = $(patsubst $(SHADER_FOLDER)/%.frag,$(SHADER_FOLDER2)/%.frag.spv,$(FRAG_SHADERS))
-COMP_SPV = $(patsubst $(SHADER_FOLDER)/%.comp,$(SHADER_FOLDER2)/%.comp.spv,$(COMP_SHADERS))
+CFLAGS   = -MMD -MP $(INCLUDES) $(WAYLAND_CFLAGS)
+CXXFLAGS = -std=c++17 -MMD -MP $(INCLUDES) $(WAYLAND_CFLAGS)
+LIBS     = $(LIBS_VK) -ldl -lpthread -lasound -lX11 $(WAYLAND_LIBS) -lm
 
-all: $(TARGET) $(VERT_SPV) $(FRAG_SPV) $(COMP_SPV)
+CORE_FOLDER          = ../../core
+CORE_MEMORY_FOLDER   = ../../core/memory
+MATH_FOLDER          = ../../core/math
+GRAPHICS_FOLDER      = ../../core/graphics
+VULKAN_FOLDER        = ../../core/graphics/vulkan
+VULKAN_MEMORY_FOLDER = ../../core/graphics/vulkan/memory
+PRIMITIVES_FOLDER    = ../../core/graphics/primitives
+AUDIO_FOLDER         = ../../core/audio
+PLATFORM_FOLDER      = ../../core/platform
+SHADER_FOLDER        = ../../core/shaders
+SHADER_OUT           = ../../core/shaders/compiled
 
-# Compile C++ files
+CPP_SRC = main.cpp \
+          $(wildcard $(CORE_FOLDER)/*.cpp) \
+          $(wildcard $(CORE_MEMORY_FOLDER)/*.cpp) \
+          $(wildcard $(MATH_FOLDER)/*.cpp) \
+          $(wildcard $(GRAPHICS_FOLDER)/*.cpp) \
+          $(wildcard $(VULKAN_FOLDER)/*.cpp) \
+          $(wildcard $(VULKAN_MEMORY_FOLDER)/*.cpp) \
+          $(wildcard $(PRIMITIVES_FOLDER)/*.cpp) \
+          $(wildcard $(AUDIO_FOLDER)/*.cpp)
+C_SRC   = $(wildcard $(PLATFORM_FOLDER)/linux/*.c)
+OBJS    = $(CPP_SRC:.cpp=.o) $(C_SRC:.c=.o)
+
+GLSL_SHADERS  = $(wildcard $(SHADER_FOLDER)/*.glsl)
+COMP_SHADERS  = $(wildcard $(SHADER_FOLDER)/*.comp)
+GLSL_VERT_SPV = $(patsubst $(SHADER_FOLDER)/%.glsl,$(SHADER_OUT)/%.vert.spv,$(GLSL_SHADERS))
+GLSL_FRAG_SPV = $(patsubst $(SHADER_FOLDER)/%.glsl,$(SHADER_OUT)/%.frag.spv,$(GLSL_SHADERS))
+COMP_SPV      = $(patsubst $(SHADER_FOLDER)/%.comp,$(SHADER_OUT)/%.comp.spv,$(COMP_SHADERS))
+
+all: $(TARGET) $(GLSL_VERT_SPV) $(GLSL_FRAG_SPV) $(COMP_SPV)
+
 $(TARGET): $(OBJS)
-	$(CC) $^ -o $@ $(CFLAGS) $(LIBS)
+	$(CXX) $^ -o $@ $(CXXFLAGS) $(LIBS)
 
-# Pattern rule for C++ compilation
 %.o: %.cpp
-	$(CC) -c $< -o $@ $(CFLAGS)
+	$(CXX) -c $< -o $@ $(CXXFLAGS)
 
-# Pattern rules for GLSL compilation
-# Use the Linux glslc command
-$(SHADER_FOLDER2)/%.vert.spv: $(SHADER_FOLDER)/%.vert
-	mkdir -p $(SHADER_FOLDER2)
-	$(GLSLC_COMPILER) $< -o $@
+%.o: %.c
+	$(CXX) -c $< -o $@ $(CXXFLAGS)
 
-$(SHADER_FOLDER2)/%.frag.spv: $(SHADER_FOLDER)/%.frag
-	mkdir -p $(SHADER_FOLDER2)
-	$(GLSLC_COMPILER) $< -o $@
+$(SHADER_OUT)/%.vert.spv: $(SHADER_FOLDER)/%.glsl
+	mkdir -p $(SHADER_OUT)
+	$(GLSL_COMPILER) -fshader-stage=vert -DVERT $< -o $@
 
-$(SHADER_FOLDER2)/%.comp.spv: $(SHADER_FOLDER)/%.comp
-	mkdir -p $(SHADER_FOLDER2)
-	$(GLSLC_COMPILER) $< -o $@
+$(SHADER_OUT)/%.frag.spv: $(SHADER_FOLDER)/%.glsl
+	mkdir -p $(SHADER_OUT)
+	$(GLSL_COMPILER) -fshader-stage=frag -DFRAG $< -o $@
+
+$(SHADER_OUT)/%.comp.spv: $(SHADER_FOLDER)/%.comp
+	mkdir -p $(SHADER_OUT)
+	$(GLSL_COMPILER) -I$(SHADER_FOLDER) $< -o $@
 
 run:
-	./main
+	./$(TARGET)
 
-# Use the Linux 'rm' command instead of Windows 'del /Q'
+-include $(OBJS:.o=.d)
+
 clean:
-	rm -f $(OBJS)
-	rm -f $(GRAPHICS_FOLDER)/*.o $(AUDIO_FOLDER)/*.o $(VULKAN_FOLDER)/*.o $(MATH_FOLDER)/*.o
-	rm -rf $(SHADER_FOLDER2)
-	rm -f $(TARGET)
+	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET)
+	rm -rf $(SHADER_OUT)
+
+endif
+
+ifeq ($(DEBUG),1)
+CFLAGS   += -DDEBUG -g
+CXXFLAGS += -DDEBUG -g
 endif

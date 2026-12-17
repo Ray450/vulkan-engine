@@ -1,0 +1,47 @@
+#version 450
+
+// Parallel tree-reduction per row: computes (rowSum, rowL2Norm) for each row of C[M x N]
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer InputMatrix { float C[]; };
+layout(std430, binding = 1) writeonly buffer RowStats    { vec2  stats[]; }; // .x = sum, .y = L2 norm
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint pad0;
+    uint pad1;
+} pc;
+
+shared float sSum[64];
+shared float sSq[64];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.M) return;
+
+    float localSum = 0.0;
+    float localSq  = 0.0;
+    for (uint col = tid; col < pc.N; col += 64u) {
+        float v = C[row * pc.N + col];
+        localSum += v;
+        localSq  += v * v;
+    }
+
+    sSum[tid] = localSum;
+    sSq[tid]  = localSq;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sSum[tid] += sSum[tid + stride];
+            sSq[tid]  += sSq[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        stats[row] = vec2(sSum[0], sqrt(sSq[0]));
+    }
+}

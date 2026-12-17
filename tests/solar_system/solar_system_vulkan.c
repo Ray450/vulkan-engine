@@ -1,16 +1,18 @@
 // solar_system_vulkan.c
-// Physics + rendering for a 7-body solar system in 3D.
+// Physics + rendering for a 9-body solar system in 3D.
 // Saturn is rendered as a sphere + a separate flat ring disc.
 //
-// Atlas slot order (must match load order in main.c):
-//   0 = Sun
-//   1 = Mercury
-//   2 = Venus
-//   3 = Earth
-//   4 = Mars
-//   5 = Jupiter
-//   6 = Saturn (planet)
-//   7 = Saturn ring
+// Atlas slot order (slot 0 is the built-in 2x2 white texture):
+//   1 = Sun
+//   2 = Mercury
+//   3 = Venus
+//   4 = Earth
+//   5 = Mars
+//   6 = Jupiter
+//   7 = Saturn (planet)
+//   8 = Uranus
+//   9 = Neptune
+//  10 = Saturn ring
 
 #include <math.h>
 #include <stdlib.h>
@@ -43,7 +45,7 @@
 #define SS_URANUS   7
 #define SS_NEPTUNE  8
 
-// On-screen radius per body in NDC units (artistic)
+// On-screen radius per body in world units (artistic)
 static const float SS_DRAW_RADIUS[SS_NUM_BODIES] = {
     0.09f,   // Sun
     0.02f,   // Mercury
@@ -60,19 +62,19 @@ static const float SS_DRAW_RADIUS[SS_NUM_BODIES] = {
 #define SS_RING_INNER  1.3f
 #define SS_RING_OUTER  2.4f
 
-// Atlas texture slot per body (planet sphere)
+// Atlas texture slot per body (slot 0 is Atlas's reserved white pixel)
 static const uint32_t SS_TEXTURE_ID[SS_NUM_BODIES] = {
-    0,  // Sun
-    1,  // Mercury
-    2,  // Venus
-    3,  // Earth
-    4,  // Mars
-    5,  // Jupiter
-    6,  // Saturn
-    7,  // Uranus
-    8,  // Neptune
+    1,  // Sun
+    2,  // Mercury
+    3,  // Venus
+    4,  // Earth
+    5,  // Mars
+    6,  // Jupiter
+    7,  // Saturn
+    8,  // Uranus
+    9,  // Neptune
 };
-#define SS_RING_TEXTURE_ID  9   // Saturn ring atlas slot
+#define SS_RING_TEXTURE_ID  10  // Saturn ring atlas slot
 
 // ---- mesh types ------------------------------------------------------------
 
@@ -96,8 +98,8 @@ static Mesh sphere_generate(float radius)
     int vertexCount = (stacks + 1) * (slices + 1);
     int indexCount  = stacks * slices * 6;
 
-    Vertex*   verts   = (Vertex*)  malloc(vertexCount * sizeof(Vertex));
-    uint16_t* indices = (uint16_t*)malloc(indexCount  * sizeof(uint16_t));
+    Vertex*   verts   = (Vertex*)  malloc((size_t)vertexCount * sizeof(Vertex));
+    uint16_t* indices = (uint16_t*)malloc((size_t)indexCount  * sizeof(uint16_t));
 
     int v = 0;
     for (int stack = 0; stack <= stacks; stack++)
@@ -115,6 +117,7 @@ static Mesh sphere_generate(float radius)
             verts[v].color    = (Vec4){ 1.0f, 1.0f, 1.0f, 1.0f };
             verts[v].texCoord = (Vec2){ (float)slice / slices, (float)stack / stacks };
             verts[v].normal   = (Vec3){ x, y, z };
+            verts[v].objectID = 0;
             v++;
         }
     }
@@ -142,19 +145,16 @@ static Mesh sphere_generate(float radius)
 }
 
 // ---- ring generation -------------------------------------------------------
-// Flat disc (XZ plane) with inner and outer radius.
-// The ring texture is mapped radially: u=0 at inner edge, u=1 at outer edge.
 
 static Mesh ring_generate(float innerRadius, float outerRadius)
 {
     int slices = SS_RING_SLICES;
 
-    // 2 verts per slice (inner + outer) = 2*(slices+1) verts
     int vertexCount = 2 * (slices + 1);
     int indexCount  = slices * 6;
 
-    Vertex*   verts   = (Vertex*)  malloc(vertexCount * sizeof(Vertex));
-    uint16_t* indices = (uint16_t*)malloc(indexCount  * sizeof(uint16_t));
+    Vertex*   verts   = (Vertex*)  malloc((size_t)vertexCount * sizeof(Vertex));
+    uint16_t* indices = (uint16_t*)malloc((size_t)indexCount  * sizeof(uint16_t));
 
     for (int i = 0; i <= slices; i++)
     {
@@ -163,17 +163,17 @@ static Mesh ring_generate(float innerRadius, float outerRadius)
         float cz = sinf(angle);
         float u  = (float)i / slices;
 
-        // inner vertex
         verts[i * 2].pos      = (Vec3){ cx * innerRadius, 0.0f, cz * innerRadius };
         verts[i * 2].color    = (Vec4){ 1.0f, 1.0f, 1.0f, 1.0f };
-        verts[i * 2].texCoord = (Vec2){ u, 1.0f };   // v=1 → inner edge of ring texture
+        verts[i * 2].texCoord = (Vec2){ u, 1.0f };
         verts[i * 2].normal   = (Vec3){ 0.0f, 1.0f, 0.0f };
+        verts[i * 2].objectID = 0;
 
-        // outer vertex
         verts[i * 2 + 1].pos      = (Vec3){ cx * outerRadius, 0.0f, cz * outerRadius };
         verts[i * 2 + 1].color    = (Vec4){ 1.0f, 1.0f, 1.0f, 1.0f };
-        verts[i * 2 + 1].texCoord = (Vec2){ u, 0.0f };   // v=0 → outer edge of ring texture
+        verts[i * 2 + 1].texCoord = (Vec2){ u, 0.0f };
         verts[i * 2 + 1].normal   = (Vec3){ 0.0f, 1.0f, 0.0f };
+        verts[i * 2 + 1].objectID = 0;
     }
 
     int idx = 0;
@@ -213,12 +213,8 @@ static SolarSystemState g_ss;
 
 void solar_system_init(void)
 {
-    g_ss.viewRadius = 6.00e+12;   // Needs to be larger than Neptune's 4.5e+12 orbit
-    
     g_ss.viewRadius = 1.5e+11;
-
-    
-    g_ss.zoomScale  = 1.0;        // Uniform camera zoom, applied in solar_system_draw()
+    g_ss.zoomScale  = 1.0;
 
     g_ss.xPos[SS_SUN]     = 0.0000e+00;
     g_ss.xPos[SS_MERCURY] = 5.7900e+10;
@@ -256,11 +252,9 @@ void solar_system_init(void)
     g_ss.mass[SS_URANUS]  = 8.6800e+25;
     g_ss.mass[SS_NEPTUNE] = 1.0200e+26;
 
-    // Generate sphere meshes
     for (int i = 0; i < SS_NUM_BODIES; i++)
         g_spheres[i] = sphere_generate(SS_DRAW_RADIUS[i]);
 
-    // Generate Saturn ring: inner/outer radius relative to Saturn's sphere radius
     float rPlanet = SS_DRAW_RADIUS[SS_SATURN];
     g_saturnRing = ring_generate(rPlanet * SS_RING_INNER, rPlanet * SS_RING_OUTER);
 }
@@ -273,7 +267,7 @@ void solar_system_update(void)
         {
             double dx = g_ss.xPos[0] - g_ss.xPos[i];
             double dy = g_ss.yPos[0] - g_ss.yPos[i];
-            double r  = sqrt(dx*dx + dy*dy);
+            double r  = sqrt(dx * dx + dy * dy);
             if (r < 1.0) continue;
 
             double F  = (SS_G * g_ss.mass[i] * g_ss.mass[0]) / (r * r);
@@ -288,48 +282,61 @@ void solar_system_update(void)
     }
 }
 
-void solar_system_draw(GraphicsObject* batch, float camOffsetX, float camOffsetY)
+void solar_system_draw(TriangleBatch* triBatch, GraphicsObject* gpuObj,
+                       const Atlas* atlas, const Camera3D* cam,
+                       VkCommandBuffer cmd, float camOffsetX, float camOffsetY)
 {
+    triangle_batch_clear(triBatch);
+    struct Vec4 white = { 1.0f, 1.0f, 1.0f, 1.0f };
+
     for (int i = 0; i < SS_NUM_BODIES; i++)
     {
         float ndcX = (float)(g_ss.xPos[i] / g_ss.viewRadius) - camOffsetX;
         float ndcY = (float)(g_ss.yPos[i] / g_ss.viewRadius) - camOffsetY;
 
-        // Draw planet sphere
-        dynamic_batch_render_mesh(
-            batch,
+        triangle_batch_render_mesh(
+            triBatch,
             (Vec3){ ndcX, ndcY, 0.0f },
-            0xFFFFFFFF,
             g_spheres[i].vertices,
             g_spheres[i].vertexCount,
             g_spheres[i].indices,
             g_spheres[i].indexCount,
-            SS_TEXTURE_ID[i]
+            white,
+            atlas->regions[SS_TEXTURE_ID[i]]
         );
 
-        // Draw Saturn ring on top of Saturn's sphere
         if (i == SS_SATURN)
         {
-            dynamic_batch_render_mesh(
-                batch,
+            triangle_batch_render_mesh(
+                triBatch,
                 (Vec3){ ndcX, ndcY, 0.0f },
-                0xFFFFFFFF,
                 g_saturnRing.vertices,
                 g_saturnRing.vertexCount,
                 g_saturnRing.indices,
                 g_saturnRing.indexCount,
-                SS_RING_TEXTURE_ID
+                white,
+                atlas->regions[SS_RING_TEXTURE_ID]
             );
         }
     }
 
-    float zoom = (float)g_ss.zoomScale;
-    batch->ubo.model                   = applyScaling(createMat4(1.0f), (struct Vec3){zoom, zoom, zoom});
-    batch->pushConstants.color = (Vec4){1.0f, 1.0f, 1.0f, 1.0f};
-    batch->pushConstants.offset        = (Vec4){0.0f, 0.0f, 0.0f, 0.0f};
-    batch->pushConstants.padding       = (Vec4){2.0f, 0.0f, 0.0f, 0.0f};
+    if (triBatch->batch.indexCount == 0) return;
 
-    dynamic_batch_flush(batch, 1);
+    vk_update_vertex_buffer(&gpuObj->vertexBuffer, triBatch->batch.vertices,
+                            triBatch->batch.vertexCount * sizeof(Vertex));
+    vk_update_index_buffer(&gpuObj->indexBuffer, triBatch->batch.indices,
+                           triBatch->batch.indexCount * sizeof(uint16_t));
+
+    float zoom = (float)g_ss.zoomScale;
+    UniformData ubo = {};
+    ubo.model = mat4_scale(mat4_identity(), (struct Vec3){ zoom, zoom, zoom });
+    ubo.light = g_light;
+    vk_update_camera_uniforms(&gpuObj->uniformBuffer.buffers[g_vulkanSync.currentFrame],
+                              &ubo, &cam->view, &cam->proj);
+
+    gpuObj->pushConstants.flags = PUSH_FLAG_UNLIT;
+    graphics_object_bind(gpuObj, cmd, NULL);
+    graphics_object_draw(gpuObj, cmd, (uint32_t)triBatch->batch.indexCount, 0, 1);
 }
 
 void solar_system_zoom(float factor)
@@ -340,7 +347,6 @@ void solar_system_zoom(float factor)
 void solar_system_radius(float factor)
 {
     g_ss.viewRadius *= (double)factor;
-    // printf("viewRadius: %f\n", g_ss.viewRadius);
 }
 
 void solar_system_cleanup(void)

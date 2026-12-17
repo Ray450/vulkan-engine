@@ -1,0 +1,893 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct RtTriangle {
+    vec4 v0;              // xyz = vertex 0
+    vec4 v1;              // xyz = vertex 1
+    vec4 v2;              // xyz = vertex 2
+    vec4 normal;          // xyz = geometric normal
+    vec4 albedoRoughness; // rgb = albedo, w = roughness (metal) OR IOR (glass, <=0 defaults to 1.5)
+    vec4 emissionMatType; // rgb = emission, w = matType (0=Diffuse, 1=Metal, 2=Glass, 3=Emissive)
+    vec4 uv01;            // xy = uv0, zw = uv1
+    vec4 uv2Pad;          // xy = uv2
+};
+
+struct RtSphere {
+    vec4 posRadius;       // xyz = center, w = radius
+    vec4 albedoRoughness; // rgb = albedo, w = roughness (metal) OR IOR (glass, <=0 defaults to 1.5)
+    vec4 emissionMatType; // rgb = emission, w = matType (0=Diffuse, 1=Metal, 2=Glass, 3=Emissive)
+    vec4 uvRect;          // uMin, vMin, uMax, vMax (0 = untextured)
+};
+
+struct RtSdf {
+    vec4 posType;         // xyz = position, w = shape (0=Sphere, 1=Box, 2=Torus, 3=Capsule)
+    vec4 paramsOp;        // xyz = shape params, w = CSG op (0=Union, 1=SmoothUnion, 2=Subtract)
+    vec4 albedoRoughness; // rgb = albedo, w = roughness (metal) OR IOR (glass)
+    vec4 emissionMatType; // rgb = emission, w = matType
+};
+
+layout(std430, binding = 0) readonly buffer TriangleBuffer {
+    RtTriangle triangles[];
+};
+
+layout(std430, binding = 1) readonly buffer SphereBuffer {
+    RtSphere spheres[];
+};
+
+layout(rgba32f, binding = 2) uniform image2D accumImage;
+layout(rgba8,   binding = 3) writeonly uniform image2D displayImage;
+layout(binding = 4) uniform sampler2D atlasSampler;
+
+struct RtBvhNode {
+    vec3 aabbMin;
+    uint leftFirst;
+    vec3 aabbMax;
+    uint triCount;
+};
+
+layout(std430, binding = 5) readonly buffer SdfBuffer {
+    RtSdf sdfs[];
+};
+
+layout(std430, binding = 6) readonly buffer BvhBuffer {
+    RtBvhNode bvhNodes[];
+};
+
+const uint RT_FLAG_WHITTED           = 1u;
+const uint RT_FLAG_SHADOWS           = 2u;
+const uint RT_FLAG_REFLECTIONS       = 4u;
+const uint RT_FLAG_CHECKER_GROUND    = 8u;
+const uint RT_FLAG_HAS_EMISSIVE_TRIS = 16u;
+
+layout(push_constant) uniform RtPushConstants {
+    vec4 camPos;       // xyz = origin,  w = fovScale
+    vec4 camFwd;       // xyz = forward, w = aspect
+    vec4 camRight;     // xyz = right,   w = sunDir.x
+    vec4 camUp;        // xyz = up,      w = sunDir.y
+    vec4 lightInfo;    // x = sunDir.z, y = ambient, z = upAxis (0=Y-up, 1=Z-up), w = skyMode (0=Studio, 1=Enclosed)
+    uint sampleCount;  // 0 = reset accumulation
+    uint triangleCount;
+    uint sphereCount;
+    uint flags;
+    uint sdfCount;
+    float time;
+    uint bvhNodeCount;
+    uint pad2;
+} pc;
+
+// Fast PCG hash RNG
+uint pcg_hash(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint state) {
+    return float(pcg_hash(state)) / 4294967295.0;
+}
+
+vec3 randUnitVector(inout uint state) {
+    float z = rand01(state) * 2.0 - 1.0;
+    float a = rand01(state) * 6.2831853;
+    float r = sqrt(max(0.0, 1.0 - z * z));
+    return vec3(r * cos(a), r * sin(a), z);
+}
+
+struct Hit {
+    float t;
+    vec3  pos;
+    vec3  normal;
+    bool  frontFace;
+    vec3  albedo;
+    float roughness; // metal roughness OR glass IOR (> 1.01 enables custom IOR + dispersion)
+    vec3  emission;
+    int   matType;
+    bool  isGroundSphere;
+    bool  found;
+};
+
+vec3 safeInvDir(vec3 rd) {
+    return vec3(
+        abs(rd.x) > 1e-8 ? 1.0 / rd.x : 1e8,
+        abs(rd.y) > 1e-8 ? 1.0 / rd.y : 1e8,
+        abs(rd.z) > 1e-8 ? 1.0 / rd.z : 1e8
+    );
+}
+
+float intersectAABB(vec3 ro, vec3 invRd, vec3 bmin, vec3 bmax, float tMax) {
+    vec3 t0 = (bmin - ro) * invRd;
+    vec3 t1 = (bmax - ro) * invRd;
+    vec3 tmin = min(t0, t1);
+    vec3 tmax = max(t0, t1);
+    float tNear = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+    float tFar  = min(min(tmax.x, tmax.y), min(tmax.z, tMax));
+    return (tNear <= tFar) ? tNear : 1e30;
+}
+
+void recordTriangleHit(uint triIdx, vec3 rd, float tHit, vec2 bary, inout Hit best) {
+    best.t = tHit;
+    best.pos = vec3(0.0); // filled by caller if needed, or compute in caller
+    vec3 n = triangles[triIdx].normal.xyz;
+    best.frontFace = dot(rd, n) < 0.0;
+    best.normal = best.frontFace ? n : -n;
+    vec2 uv0 = triangles[triIdx].uv01.xy;
+    vec2 uv1 = triangles[triIdx].uv01.zw;
+    vec2 uv2 = triangles[triIdx].uv2Pad.xy;
+    vec2 hitUV = (1.0 - bary.x - bary.y) * uv0 + bary.x * uv1 + bary.y * uv2;
+    vec3 texCol = textureLod(atlasSampler, hitUV, 0.0).rgb;
+    best.albedo = triangles[triIdx].albedoRoughness.rgb * texCol;
+    best.roughness = triangles[triIdx].albedoRoughness.w;
+    best.emission = triangles[triIdx].emissionMatType.rgb;
+    best.matType = int(triangles[triIdx].emissionMatType.w + 0.5);
+    best.isGroundSphere = false;
+    best.found = true;
+}
+
+// Moller-Trumbore ray-triangle intersection returning t and barycentric (u, v)
+bool intersectTriangle(vec3 ro, vec3 rd, RtTriangle tri, float tMax, out float tHit, out vec2 bary) {
+    vec3 e1 = tri.v1.xyz - tri.v0.xyz;
+    vec3 e2 = tri.v2.xyz - tri.v0.xyz;
+    vec3 h  = cross(rd, e2);
+    float a = dot(e1, h);
+    if (abs(a) < 1e-6) return false;
+    float f = 1.0 / a;
+    vec3 s  = ro - tri.v0.xyz;
+    float u = f * dot(s, h);
+    if (u < 0.0 || u > 1.0) return false;
+    vec3 q  = cross(s, e1);
+    float v = f * dot(rd, q);
+    if (v < 0.0 || u + v > 1.0) return false;
+    float t = f * dot(e2, q);
+    if (t > 0.001 && t < tMax) {
+        tHit = t;
+        bary = vec2(u, v);
+        return true;
+    }
+    return false;
+}
+
+// Data-driven SDF primitives + CSG (active only when pc.sdfCount > 0)
+float evalSdfShape(vec3 p, int shapeType, vec3 prm) {
+    if (shapeType == 0) {
+        return length(p) - prm.x; // Sphere
+    } else if (shapeType == 1) {
+        // Rounded Box (halfExtents = prm, corner radius = 0.06)
+        vec3 q = abs(p) - (prm - vec3(0.06));
+        return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - 0.06;
+    } else if (shapeType == 2) {
+        // Torus in XZ plane (facing camera along Y)
+        vec2 q = vec2(length(p.xz) - prm.x, p.y);
+        return length(q) - prm.y;
+    } else if (shapeType == 3) {
+        // Vertical Capsule along Z (half-height = prm.x, radius = prm.y)
+        vec3 q = p;
+        q.z -= clamp(q.z, -prm.x, prm.x);
+        return length(q) - prm.y;
+    } else {
+        // Animated multi-octave ocean wave plane (prm.x = amp, prm.y = freq, prm.z = time)
+        float f = max(prm.y, 0.1);
+        float tm = prm.z;
+        float h = sin(p.x * f + tm * 1.4) * cos(p.y * f * 0.85 - tm * 1.1) * 0.55
+                + sin((p.x * 0.7 + p.y * 0.9) * f * 1.9 - tm * 2.1) * 0.28
+                + cos((p.x * 1.3 - p.y * 0.6) * f * 3.1 + tm * 2.7) * 0.14;
+        return (p.z - h * prm.x) * 0.65;
+    }
+}
+
+float mapSdf(vec3 p, out int hitIdx) {
+    float d = 1e20;
+    hitIdx = -1;
+    for (uint i = 0u; i < pc.sdfCount; i++) {
+        vec3 q = p - sdfs[i].posType.xyz;
+        int sType = int(sdfs[i].posType.w + 0.5);
+        int op    = int(sdfs[i].paramsOp.w + 0.5);
+        float di  = evalSdfShape(q, sType, sdfs[i].paramsOp.xyz);
+
+        if (op == 0) {
+            if (di < d) { d = di; hitIdx = int(i); }
+        } else if (op == 1) {
+            float k = 0.32;
+            float h = clamp(0.5 + 0.5 * (di - d) / k, 0.0, 1.0);
+            d = mix(di, d, h) - k * h * (1.0 - h);
+            if (h < 0.5) hitIdx = int(i);
+        } else {
+            if (-di > d) { d = -di; hitIdx = int(i); }
+        }
+    }
+    return d;
+}
+
+vec3 calcSdfNormal(vec3 p) {
+    const vec2 e = vec2(0.001, -0.001);
+    int dummy;
+    return normalize(
+        e.xyy * mapSdf(p + e.xyy, dummy) +
+        e.yyx * mapSdf(p + e.yyx, dummy) +
+        e.yxy * mapSdf(p + e.yxy, dummy) +
+        e.xxx * mapSdf(p + e.xxx, dummy)
+    );
+}
+
+bool intersectScene(vec3 ro, vec3 rd, out Hit best) {
+    best.t = 1e20;
+    best.found = false;
+    best.isGroundSphere = false;
+
+    // 1. Analytic spheres (skip RT_MAT_FLAME == 4; flames are rendered volumetrically)
+    for (uint i = 0u; i < pc.sphereCount; i++) {
+        if (int(spheres[i].emissionMatType.w + 0.5) == 4) continue;
+        vec3 center = spheres[i].posRadius.xyz;
+        float radius = spheres[i].posRadius.w;
+        vec3 oc = ro - center;
+        float b = dot(oc, rd);
+        float c = dot(oc, oc) - radius * radius;
+        float disc = b * b - c;
+        if (disc < 0.0) continue;
+        float sq = sqrt(disc);
+        float t = -b - sq;
+        if (t < 0.001) t = -b + sq;
+        if (t > 0.001 && t < best.t) {
+            best.t = t;
+            best.pos = ro + rd * t;
+            vec3 outN = (best.pos - center) / radius;
+            best.frontFace = dot(rd, outN) < 0.0;
+            best.normal = best.frontFace ? outN : -outN;
+            best.albedo = spheres[i].albedoRoughness.rgb;
+            best.roughness = spheres[i].albedoRoughness.w;
+            best.emission = spheres[i].emissionMatType.rgb;
+            best.matType = int(spheres[i].emissionMatType.w + 0.5);
+            vec4 rect = spheres[i].uvRect;
+            if (rect.z > rect.x && rect.w > rect.y) {
+                float u, v;
+                float spin = pc.time * (0.045 + 0.018 * float(i % 5u));
+                if (pc.lightInfo.z > 0.5) {
+                    // Z-up spherical coordinates
+                    u = fract(0.5 + atan(outN.y, outN.x) / 6.2831853 + spin);
+                    v = 0.5 - asin(clamp(outN.z, -1.0, 1.0)) / 3.14159265;
+                } else {
+                    // Y-up spherical coordinates
+                    u = fract(0.5 + atan(outN.z, outN.x) / 6.2831853 + spin);
+                    v = 0.5 - asin(clamp(outN.y, -1.0, 1.0)) / 3.14159265;
+                }
+                vec2 sUV = mix(rect.xy, rect.zw, vec2(u, v));
+                vec3 texCol = textureLod(atlasSampler, sUV, 0.0).rgb;
+                best.albedo *= texCol;
+                if (best.matType == 3) best.emission *= texCol;
+            }
+            best.isGroundSphere = (i == 0u && radius > 50.0);
+            best.found = true;
+        }
+    }
+
+    // 2. Triangles (BVH traversal when bvhNodeCount > 0, else linear loop)
+    if (pc.bvhNodeCount > 0u) {
+        vec3 invRd = safeInvDir(rd);
+        float rootDist = intersectAABB(ro, invRd, bvhNodes[0].aabbMin, bvhNodes[0].aabbMax, best.t);
+        if (rootDist < 1e29) {
+            uint  stack[32];
+            float distStack[32];
+            int sp = 0;
+            stack[sp]     = 0u;
+            distStack[sp] = rootDist;
+            sp++;
+            while (sp > 0) {
+                sp--;
+                if (distStack[sp] >= best.t) continue;
+                uint nodeIdx = stack[sp];
+                RtBvhNode node = bvhNodes[nodeIdx];
+                if (node.triCount > 0u) {
+                    uint endIdx = node.leftFirst + node.triCount;
+                    for (uint i = node.leftFirst; i < endIdx; i++) {
+                        float tHit;
+                        vec2 bary;
+                        if (intersectTriangle(ro, rd, triangles[i], best.t, tHit, bary)) {
+                            recordTriangleHit(i, rd, tHit, bary, best);
+                            best.pos = ro + rd * tHit;
+                        }
+                    }
+                } else {
+                    uint c1 = node.leftFirst;
+                    uint c2 = node.leftFirst + 1u;
+                    float d1 = intersectAABB(ro, invRd, bvhNodes[c1].aabbMin, bvhNodes[c1].aabbMax, best.t);
+                    float d2 = intersectAABB(ro, invRd, bvhNodes[c2].aabbMin, bvhNodes[c2].aabbMax, best.t);
+                    if (d1 > d2) {
+                        if (d1 < best.t && sp < 31) { stack[sp] = c1; distStack[sp] = d1; sp++; }
+                        if (d2 < best.t && sp < 31) { stack[sp] = c2; distStack[sp] = d2; sp++; }
+                    } else {
+                        if (d2 < best.t && sp < 31) { stack[sp] = c2; distStack[sp] = d2; sp++; }
+                        if (d1 < best.t && sp < 31) { stack[sp] = c1; distStack[sp] = d1; sp++; }
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint i = 0u; i < pc.triangleCount; i++) {
+            float tHit;
+            vec2 bary;
+            if (intersectTriangle(ro, rd, triangles[i], best.t, tHit, bary)) {
+                recordTriangleHit(i, rd, tHit, bary, best);
+                best.pos = ro + rd * tHit;
+            }
+        }
+    }
+
+    // 3. Data-driven SDF primitives (skipped completely when pc.sdfCount == 0)
+    if (pc.sdfCount > 0u) {
+        float tSdf = 0.002;
+        float tLimit = min(best.t, 60.0);
+        for (int step = 0; step < 80; step++) {
+            if (tSdf >= tLimit) break;
+            int hitIdx;
+            float d = mapSdf(ro + rd * tSdf, hitIdx);
+            if (d < 0.0015 && hitIdx >= 0) {
+                best.t = tSdf;
+                best.pos = ro + rd * tSdf;
+                vec3 n = calcSdfNormal(best.pos);
+                best.frontFace = dot(rd, n) < 0.0;
+                best.normal = best.frontFace ? n : -n;
+                best.albedo = sdfs[hitIdx].albedoRoughness.rgb;
+                best.roughness = sdfs[hitIdx].albedoRoughness.w;
+                best.emission = sdfs[hitIdx].emissionMatType.rgb;
+                best.matType = int(sdfs[hitIdx].emissionMatType.w + 0.5);
+                best.isGroundSphere = false;
+                best.found = true;
+                break;
+            }
+            tSdf += max(d, 0.004);
+        }
+    }
+
+    return best.found;
+}
+
+bool traceShadowRay(vec3 ro, vec3 rd, float maxDist) {
+    for (uint i = 0u; i < pc.sphereCount; i++) {
+        int mType = int(spheres[i].emissionMatType.w + 0.5);
+        if (mType == 3 || mType == 4) continue;
+        vec3 oc = ro - spheres[i].posRadius.xyz;
+        float r = spheres[i].posRadius.w;
+        float b = dot(oc, rd);
+        float c = dot(oc, oc) - r * r;
+        float disc = b * b - c;
+        if (disc >= 0.0) {
+            float t = -b - sqrt(disc);
+            if (t > 0.001 && t < maxDist) return true;
+        }
+    }
+    if (pc.bvhNodeCount > 0u) {
+        vec3 invRd = safeInvDir(rd);
+        if (intersectAABB(ro, invRd, bvhNodes[0].aabbMin, bvhNodes[0].aabbMax, maxDist) < 1e29) {
+            uint stack[32];
+            int sp = 0;
+            stack[sp++] = 0u;
+            while (sp > 0) {
+                uint nodeIdx = stack[--sp];
+                RtBvhNode node = bvhNodes[nodeIdx];
+                if (node.triCount > 0u) {
+                    uint endIdx = node.leftFirst + node.triCount;
+                    for (uint i = node.leftFirst; i < endIdx; i++) {
+                        int mType = int(triangles[i].emissionMatType.w + 0.5);
+                        if (mType == 3) continue;
+                        float tHit;
+                        vec2 bary;
+                        if (intersectTriangle(ro, rd, triangles[i], maxDist, tHit, bary)) {
+                            return true;
+                        }
+                    }
+                } else {
+                    uint c1 = node.leftFirst;
+                    uint c2 = node.leftFirst + 1u;
+                    float d1 = intersectAABB(ro, invRd, bvhNodes[c1].aabbMin, bvhNodes[c1].aabbMax, maxDist);
+                    float d2 = intersectAABB(ro, invRd, bvhNodes[c2].aabbMin, bvhNodes[c2].aabbMax, maxDist);
+                    if (d1 < 1e29 && sp < 31) stack[sp++] = c1;
+                    if (d2 < 1e29 && sp < 31) stack[sp++] = c2;
+                }
+            }
+        }
+    } else {
+        for (uint i = 0u; i < pc.triangleCount; i++) {
+            int mType = int(triangles[i].emissionMatType.w + 0.5);
+            if (mType == 3) continue;
+            float tHit;
+            vec2 bary;
+            if (intersectTriangle(ro, rd, triangles[i], maxDist, tHit, bary)) {
+                return true;
+            }
+        }
+    }
+    if (pc.sdfCount > 0u) {
+        float tSdf = 0.01;
+        float tLimit = min(maxDist, 25.0);
+        for (int step = 0; step < 36; step++) {
+            if (tSdf >= tLimit) break;
+            int hitIdx;
+            float d = mapSdf(ro + rd * tSdf, hitIdx);
+            if (d < 0.002 && hitIdx >= 0) {
+                if (int(sdfs[hitIdx].emissionMatType.w + 0.5) != 3) return true;
+            }
+            tSdf += max(d, 0.008);
+        }
+    }
+    return false;
+}
+
+float starHash31(vec3 p) {
+    p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+    p += dot(p, p.yxz + 19.19);
+    return fract((p.x + p.y) * p.z);
+}
+
+float vnoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = starHash31(i + vec3(0,0,0));
+    float n100 = starHash31(i + vec3(1,0,0));
+    float n010 = starHash31(i + vec3(0,1,0));
+    float n110 = starHash31(i + vec3(1,1,0));
+    float n001 = starHash31(i + vec3(0,0,1));
+    float n101 = starHash31(i + vec3(1,0,1));
+    float n011 = starHash31(i + vec3(0,1,1));
+    float n111 = starHash31(i + vec3(1,1,1));
+    float nx00 = mix(n000, n100, f.x);
+    float nx10 = mix(n010, n110, f.x);
+    float nx01 = mix(n001, n101, f.x);
+    float nx11 = mix(n011, n111, f.x);
+    return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+}
+
+float flameFbm(vec3 p) {
+    float v = 0.0;
+    float a = 0.55;
+    for (int k = 0; k < 3; k++) {
+        v += a * vnoise3(p);
+        p = p * 2.07 + vec3(13.1, 7.7, 5.3);
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Bounded volumetric raymarching for RT_MAT_FLAME (matType == 4) spheres
+vec3 integrateFlames(vec3 ro, vec3 rd, float tMax) {
+    vec3 glow = vec3(0.0);
+    for (uint i = 0u; i < pc.sphereCount; i++) {
+        if (int(spheres[i].emissionMatType.w + 0.5) != 4) continue;
+        vec3 center = spheres[i].posRadius.xyz;
+        float radius = spheres[i].posRadius.w;
+        vec3 oc = ro - center;
+        float b = dot(oc, rd);
+        float c = dot(oc, oc) - radius * radius;
+        float disc = b * b - c;
+        if (disc <= 0.0) continue;
+
+        float sq = sqrt(disc);
+        float t0 = max(0.001, -b - sq);
+        float t1 = min(tMax,  -b + sq);
+        if (t0 >= t1) continue;
+
+        const int STEPS = 24;
+        float dt = (t1 - t0) / float(STEPS);
+        vec3 accum = vec3(0.0);
+        float tm = pc.time;
+
+        for (int s = 0; s < STEPS; s++) {
+            float t = t0 + (float(s) + 0.5) * dt;
+            vec3 p = (ro + rd * t - center) / radius; // [-1, 1] local flame space (Z-up)
+
+            float h = clamp((p.z + 0.85) / 1.70, 0.0, 1.0); // 0 = wick base, 1 = tip
+            // Gentle wind sway stronger near the tip
+            float sway = h * h;
+            p.x -= (0.14 * sin(tm * 4.2 + p.z * 2.5) + 0.06 * sin(tm * 10.7)) * sway;
+            p.y -= (0.09 * cos(tm * 3.6 + p.z * 2.1)) * sway;
+
+            // Teardrop profile: fuller near bottom, tapering cleanly to a sharp tip
+            float teardropR = mix(0.42, 0.04, pow(h, 0.85)) * smoothstep(0.0, 0.18, h);
+            float radial = length(p.xy);
+
+            // Rising 3D turbulence
+            float turb = flameFbm(p * 3.2 - vec3(0.0, 0.0, tm * 5.2)) - 0.5;
+            float distToCore = radial - teardropR + turb * (0.14 + 0.20 * h);
+
+            float density = smoothstep(0.24, -0.14, distToCore) * smoothstep(1.0, 0.65, h) * smoothstep(0.0, 0.08, h);
+
+            if (density > 0.001) {
+                // Blackbody temperature gradient: blue base -> white-yellow core -> orange -> red wisps
+                vec3 blueBase = vec3(0.18, 0.42, 1.60);
+                vec3 hotCore  = vec3(3.40, 2.75, 1.45);
+                vec3 midFire  = vec3(2.50, 0.92, 0.12);
+                vec3 tipFire  = vec3(1.25, 0.20, 0.02);
+
+                vec3 col = mix(tipFire, midFire, smoothstep(0.05, 0.45, density));
+                col = mix(col, hotCore, smoothstep(0.45, 0.90, density) * smoothstep(0.10, 0.35, h) * smoothstep(0.85, 0.35, h));
+                col = mix(blueBase, col, smoothstep(0.06, 0.24, h));
+
+                accum += col * density * (dt / radius) * 3.8;
+            }
+
+            // Soft radial warm halo around the flame
+            float halo = exp(-dot(p, p) * 4.2) * 0.18;
+            accum += vec3(1.0, 0.45, 0.12) * halo * (dt / radius);
+        }
+
+        glow += accum;
+    }
+    return glow;
+}
+
+vec3 getSky(vec3 rd) {
+    if (pc.lightInfo.w > 1.5) {
+        // Deep space: subtle Milky Way nebula band + crisp multi-scale starfield
+        vec3 bg = vec3(0.004, 0.006, 0.014);
+        float band = exp(-abs(rd.z * 0.85 + rd.x * 0.45) * 4.5);
+        bg += vec3(0.035, 0.042, 0.075) * band;
+
+        // Layer 1: bright colored stars
+        vec3 g1 = floor(rd * 180.0);
+        float h1 = starHash31(g1);
+        if (h1 > 0.994) {
+            float b = pow((h1 - 0.994) / 0.006, 2.0) * 2.2;
+            vec3 starCol = mix(vec3(0.75, 0.86, 1.0), vec3(1.0, 0.88, 0.72), starHash31(g1 + 7.1));
+            bg += starCol * b;
+        }
+        // Layer 2: dense faint background stars
+        vec3 g2 = floor(rd * 340.0);
+        float h2 = starHash31(g2);
+        if (h2 > 0.992) {
+            float b = pow((h2 - 0.992) / 0.008, 1.8) * 0.85;
+            bg += vec3(0.85, 0.90, 1.0) * b;
+        }
+        return bg;
+    }
+    if (pc.lightInfo.w > 0.5) {
+        return vec3(0.02, 0.02, 0.03);
+    }
+    float upCoord = (pc.lightInfo.z > 0.5) ? rd.z : rd.y;
+    float g = clamp(upCoord * 0.5 + 0.5, 0.0, 1.0);
+    vec3 sky = mix(vec3(0.75, 0.82, 0.92), vec3(0.18, 0.36, 0.72), pow(g, 0.6));
+    vec3 sunDir = normalize(vec3(pc.camRight.w, pc.camUp.w, pc.lightInfo.x));
+    sky += vec3(1.0, 0.92, 0.78) * pow(max(dot(rd, sunDir), 0.0), 96.0) * 2.2;
+    return sky;
+}
+
+vec3 evalAlbedo(Hit h) {
+    if (h.isGroundSphere && (pc.flags & RT_FLAG_CHECKER_GROUND) != 0u) {
+        vec2 p = (pc.lightInfo.z > 0.5) ? h.pos.xy : h.pos.xz;
+        float chk = mod(floor(p.x * 1.5) + floor(p.y * 1.5), 2.0);
+        return mix(vec3(0.14, 0.16, 0.20), vec3(0.76, 0.78, 0.82), chk);
+    }
+    return h.albedo;
+}
+
+vec3 tracePath(vec3 ro, vec3 rd, inout uint rng) {
+    vec3 radiance = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    int spectralChannel = -1; // -1 = full RGB, 0/1/2 = R/G/B hero wavelength for dispersive glass
+
+    for (int bounce = 0; bounce < 6; bounce++) {
+        Hit h;
+        bool didHit = intersectScene(ro, rd, h);
+        radiance += throughput * integrateFlames(ro, rd, didHit ? h.t : 1e20);
+        if (!didHit) {
+            radiance += throughput * getSky(rd);
+            break;
+        }
+
+        if (h.matType == 3) {
+            radiance += throughput * h.emission;
+            break;
+        }
+
+        vec3 albedo = evalAlbedo(h);
+        vec3 newDir;
+
+        if (h.matType == 0) {
+            vec3 scatter = h.normal + randUnitVector(rng);
+            float lenSq = dot(scatter, scatter);
+            newDir = (lenSq < 1e-6) ? h.normal : scatter * inversesqrt(lenSq);
+            throughput *= albedo;
+            ro = h.pos + h.normal * 0.002;
+        } else if (h.matType == 1) {
+            vec3 refl = reflect(rd, h.normal);
+            vec3 scatter = refl + h.roughness * randUnitVector(rng);
+            float lenSq = dot(scatter, scatter);
+            newDir = (lenSq < 1e-6) ? refl : scatter * inversesqrt(lenSq);
+            if (dot(newDir, h.normal) <= 0.0) break;
+            throughput *= albedo;
+            ro = h.pos + h.normal * 0.002;
+        } else {
+            // Glass / Diamond (custom IOR in h.roughness when > 1.01, default 1.5)
+            float baseIor = (h.roughness > 1.01) ? h.roughness : 1.5;
+            float matIor = baseIor;
+            if (baseIor > 1.55) {
+                if (spectralChannel < 0) {
+                    float pick = rand01(rng);
+                    if (pick < 0.33333) {
+                        spectralChannel = 0;
+                        throughput *= vec3(3.0, 0.0, 0.0);
+                    } else if (pick < 0.66666) {
+                        spectralChannel = 1;
+                        throughput *= vec3(0.0, 3.0, 0.0);
+                    } else {
+                        spectralChannel = 2;
+                        throughput *= vec3(0.0, 0.0, 3.0);
+                    }
+                }
+                float disp = (baseIor - 1.5) * 0.085;
+                matIor = baseIor + (float(spectralChannel) - 1.0) * disp;
+            }
+
+            float ior = h.frontFace ? (1.0 / matIor) : matIor;
+            float cosTheta = min(dot(-rd, h.normal), 1.0);
+            float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+            float r0 = (1.0 - ior) / (1.0 + ior);
+            r0 = r0 * r0;
+            float schlick = r0 + (1.0 - r0) * pow(1.0 - cosTheta, 5.0);
+            if (ior * sinTheta > 1.0 || schlick > rand01(rng)) {
+                newDir = reflect(rd, h.normal);
+                ro = h.pos + h.normal * 0.002;
+            } else {
+                newDir = refract(rd, h.normal, ior);
+                ro = h.pos - h.normal * 0.002;
+            }
+            throughput *= albedo;
+        }
+
+        rd = newDir;
+    }
+
+    if (any(isnan(radiance)) || any(isinf(radiance))) {
+        return vec3(0.0);
+    }
+    return clamp(radiance, vec3(0.0), vec3(20.0));
+}
+
+vec3 shadeDirectWhitted(Hit h, vec3 rd) {
+    vec3 albedo = evalAlbedo(h);
+    vec3 sunDir = normalize(vec3(pc.camRight.w, pc.camUp.w, pc.lightInfo.x));
+    float ambient = pc.lightInfo.y;
+    bool useShadows = (pc.flags & RT_FLAG_SHADOWS) != 0u;
+
+    vec3 col = albedo * ambient;
+
+    if (pc.lightInfo.w < 0.5) {
+        float diff = max(dot(h.normal, sunDir), 0.0);
+        if (diff > 0.0) {
+            bool shadowed = useShadows && traceShadowRay(h.pos + h.normal * 0.003, sunDir, 40.0);
+            if (!shadowed) {
+                vec3 halfV = normalize(sunDir - rd);
+                float spec = pow(max(dot(h.normal, halfV), 0.0), 48.0) * (1.0 - clamp(h.roughness, 0.0, 1.0)) * 0.45;
+                col += (albedo * diff + vec3(spec)) * vec3(1.0, 0.96, 0.88);
+            }
+        }
+    }
+
+    bool isSpace = (pc.lightInfo.w > 1.5);
+    for (uint i = 0u; i < pc.sphereCount; i++) {
+        int mType = int(spheres[i].emissionMatType.w + 0.5);
+        if (mType != 3 && mType != 4) continue;
+        vec3 toL = spheres[i].posRadius.xyz - h.pos;
+        float dist = length(toL);
+        vec3 L = toL / max(dist, 1e-4);
+        float ndl = max(dot(h.normal, L), 0.0);
+        if (ndl > 0.0) {
+            bool shadowed = useShadows && traceShadowRay(h.pos + h.normal * 0.003, L, dist - spheres[i].posRadius.w - 0.01);
+            if (!shadowed) {
+                float atten = isSpace ? (1.0 / (1.0 + 0.012 * dist * dist)) : (1.0 / (1.0 + 0.22 * dist * dist));
+                float gain  = isSpace ? 0.16 : 0.55;
+                col += albedo * spheres[i].emissionMatType.rgb * ndl * atten * gain;
+                if (isSpace) {
+                    // Subtle atmospheric Fresnel rim glow on the sunlit limb
+                    float rim = pow(1.0 - max(dot(h.normal, -rd), 0.0), 3.2) * ndl;
+                    col += mix(albedo, vec3(0.55, 0.78, 1.0), 0.5) * rim * 0.45;
+                }
+            }
+        }
+    }
+
+    if ((pc.flags & RT_FLAG_HAS_EMISSIVE_TRIS) != 0u) {
+        for (uint i = 0u; i < pc.triangleCount; i++) {
+            if (int(triangles[i].emissionMatType.w + 0.5) != 3) continue;
+            vec3 center = (triangles[i].v0.xyz + triangles[i].v1.xyz + triangles[i].v2.xyz) * (1.0 / 3.0);
+            vec3 toL = center - h.pos;
+            float dist = length(toL);
+            vec3 L = toL / max(dist, 1e-4);
+            float ndl = max(dot(h.normal, L), 0.0);
+            if (ndl > 0.0) {
+                bool shadowed = useShadows && traceShadowRay(h.pos + h.normal * 0.003, L, dist - 0.05);
+                if (!shadowed) {
+                    float atten = 1.0 / (1.0 + 0.28 * dist * dist);
+                    col += albedo * triangles[i].emissionMatType.rgb * ndl * atten * 0.22;
+                }
+            }
+        }
+    }
+
+    return col;
+}
+
+vec3 traceWhittedSimple(vec3 ro, vec3 rd, float fixedIor, int maxBounces) {
+    vec3 color = vec3(0.0);
+    vec3 weight = vec3(1.0);
+    bool useRefl = (pc.flags & RT_FLAG_REFLECTIONS) != 0u;
+
+    for (int bounce = 0; bounce < maxBounces; bounce++) {
+        Hit h;
+        bool didHit = intersectScene(ro, rd, h);
+        color += weight * integrateFlames(ro, rd, didHit ? h.t : 1e20);
+        if (!didHit) {
+            color += weight * getSky(rd);
+            break;
+        }
+        if (h.matType == 3) {
+            color += weight * h.emission;
+            break;
+        }
+
+        if (h.matType == 2 && useRefl) {
+            float matIor = (fixedIor > 0.0) ? fixedIor : ((h.roughness > 1.01) ? h.roughness : 1.5);
+            float ior = h.frontFace ? (1.0 / matIor) : matIor;
+            float cosTheta = min(dot(-rd, h.normal), 1.0);
+            float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+            bool reflected = (ior * sinTheta > 1.0);
+            vec3 nextDir = reflected ? reflect(rd, h.normal) : refract(rd, h.normal, ior);
+            ro = h.pos + (reflected ? h.normal : -h.normal) * 0.003;
+            rd = nextDir;
+            weight *= h.albedo * 0.94;
+        } else if (h.matType == 1 && useRefl) {
+            float reflAmt = clamp(1.0 - h.roughness, 0.0, 1.0);
+            color += weight * shadeDirectWhitted(h, rd) * (1.0 - reflAmt * 0.85);
+            weight *= evalAlbedo(h) * reflAmt;
+            ro = h.pos + h.normal * 0.003;
+            rd = reflect(rd, h.normal);
+            if (max(weight.r, max(weight.g, weight.b)) < 0.02) break;
+        } else {
+            color += weight * shadeDirectWhitted(h, rd);
+            break;
+        }
+    }
+    return color;
+}
+
+vec3 traceWhitted(vec3 ro, vec3 rd) {
+    vec3 color = vec3(0.0);
+    vec3 weight = vec3(1.0);
+    bool useRefl = (pc.flags & RT_FLAG_REFLECTIONS) != 0u;
+
+    for (int bounce = 0; bounce < 4; bounce++) {
+        Hit h;
+        bool didHit = intersectScene(ro, rd, h);
+        color += weight * integrateFlames(ro, rd, didHit ? h.t : 1e20);
+        if (!didHit) {
+            color += weight * getSky(rd);
+            break;
+        }
+        if (h.matType == 3) {
+            color += weight * h.emission;
+            break;
+        }
+
+        if (h.matType == 2 && useRefl) {
+            float baseIor = (h.roughness > 1.01) ? h.roughness : 1.5;
+            if (baseIor > 1.55) {
+                // Dispersive diamond/gemstone: split R/G/B refraction + crisp Fresnel reflection
+                float disp = (baseIor - 1.5) * 0.085;
+                float cosTheta = min(dot(-rd, h.normal), 1.0);
+                float r0 = (1.0 - baseIor) / (1.0 + baseIor);
+                r0 = r0 * r0;
+                float fresnel = r0 + (1.0 - r0) * pow(1.0 - cosTheta, 5.0);
+
+                vec3 reflCol = traceWhittedSimple(h.pos + h.normal * 0.003, reflect(rd, h.normal), 0.0, 2);
+
+                vec3 refrCol;
+                float iors[3] = float[3](baseIor - disp, baseIor, baseIor + disp);
+                for (int c = 0; c < 3; c++) {
+                    float ior = h.frontFace ? (1.0 / iors[c]) : iors[c];
+                    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+                    bool tir = (ior * sinTheta > 1.0);
+                    vec3 d = tir ? reflect(rd, h.normal) : refract(rd, h.normal, ior);
+                    vec3 o = h.pos + (tir ? h.normal : -h.normal) * 0.003;
+                    vec3 chCol = traceWhittedSimple(o, d, iors[c], 3);
+                    refrCol[c] = chCol[c];
+                }
+
+                color += weight * h.albedo * mix(refrCol, reflCol, clamp(fresnel, 0.08, 0.85));
+                break;
+            }
+
+            float ior = h.frontFace ? (1.0 / baseIor) : baseIor;
+            float cosTheta = min(dot(-rd, h.normal), 1.0);
+            float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+            bool tir = (ior * sinTheta > 1.0);
+            if (bounce == 0 && !tir && h.frontFace && baseIor > 1.01 && baseIor < 1.45) {
+                // Water / dielectric Fresnel blend (crisp sky/sun reflection + seabed refraction)
+                float r0 = (1.0 - baseIor) / (1.0 + baseIor);
+                r0 = r0 * r0;
+                float fresnel = clamp(r0 + (1.0 - r0) * pow(1.0 - cosTheta, 5.0), 0.04, 0.92);
+                vec3 reflCol = traceWhittedSimple(h.pos + h.normal * 0.004, reflect(rd, h.normal), 0.0, 2);
+                vec3 refrCol = traceWhittedSimple(h.pos - h.normal * 0.004, refract(rd, h.normal, ior), 0.0, 2) * h.albedo;
+                color += weight * mix(refrCol, reflCol, fresnel);
+                break;
+            }
+            vec3 nextDir = tir ? reflect(rd, h.normal) : refract(rd, h.normal, ior);
+            ro = h.pos + (tir ? h.normal : -h.normal) * 0.003;
+            rd = nextDir;
+            weight *= h.albedo * 0.94;
+        } else if (h.matType == 1 && useRefl) {
+            float reflAmt = clamp(1.0 - h.roughness, 0.0, 1.0);
+            color += weight * shadeDirectWhitted(h, rd) * (1.0 - reflAmt * 0.85);
+            weight *= evalAlbedo(h) * reflAmt;
+            ro = h.pos + h.normal * 0.003;
+            rd = reflect(rd, h.normal);
+            if (max(weight.r, max(weight.g, weight.b)) < 0.02) break;
+        } else {
+            color += weight * shadeDirectWhitted(h, rd);
+            break;
+        }
+    }
+    return color;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size  = imageSize(displayImage);
+    if (pixel.x >= size.x || pixel.y >= size.y) return;
+
+    uint rng = uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + (pc.sampleCount + 1u) * 26699u;
+    bool isWhitted = (pc.flags & RT_FLAG_WHITTED) != 0u;
+
+    vec2 jitter = isWhitted ? vec2(0.5) : vec2(rand01(rng), rand01(rng));
+    vec2 uv = (vec2(pixel) + jitter) / vec2(size);
+    vec2 ndc = uv * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+
+    vec3 rd = normalize(
+        pc.camFwd.xyz * pc.camPos.w +
+        pc.camRight.xyz * (ndc.x * pc.camFwd.w) +
+        pc.camUp.xyz * ndc.y
+    );
+
+    vec3 finalColor;
+    if (isWhitted) {
+        finalColor = traceWhitted(pc.camPos.xyz, rd);
+    } else {
+        vec3 sampleCol = tracePath(pc.camPos.xyz, rd, rng);
+        vec3 accum;
+        if (pc.sampleCount == 0u) {
+            accum = sampleCol;
+        } else {
+            vec3 prev = imageLoad(accumImage, pixel).rgb;
+            if (any(isnan(prev)) || any(isinf(prev))) prev = sampleCol;
+            accum = mix(prev, sampleCol, 1.0 / float(pc.sampleCount + 1u));
+        }
+        imageStore(accumImage, pixel, vec4(accum, 1.0));
+        finalColor = accum;
+    }
+
+    // ACES filmic tonemapping + gamma correction
+    vec3 x = max(finalColor, vec3(0.0));
+    finalColor = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    finalColor = pow(clamp(finalColor, 0.0, 1.0), vec3(1.0 / 2.2));
+
+    imageStore(displayImage, pixel, vec4(finalColor, 1.0));
+}
